@@ -1,0 +1,264 @@
+================================================================================
+                    KLYVE EMAIL EXTRACTION PROCESS
+================================================================================
+
+This document explains:
+  1. How we access Gmail via OAuth
+  2. How we identify networking/recruitment emails
+
+================================================================================
+PART 1: ACCESSING GMAIL VIA OAUTH
+================================================================================
+
+OVERVIEW
+--------
+OAuth 2.0 allows users to grant our application access to their Gmail without 
+sharing their password. The user authorizes specific permissions (scopes), and 
+Google provides us with access tokens to make API calls on their behalf.
+
+
+STEP-BY-STEP OAUTH FLOW
+-----------------------
+
+Step 1: User Clicks "Connect Gmail"
+   - Frontend sends request to our backend: GET /auth/gmail/login
+   - Backend generates a Google OAuth authorization URL with:
+     * Our Google Client ID (identifies our app)
+     * Requested scopes (permissions we need)
+     * Redirect URI (where Google sends user after authorization)
+     * State parameter (to track which user is authenticating)
+
+Step 2: User Redirected to Google
+   - User is redirected to accounts.google.com
+   - Google shows consent screen listing permissions we're requesting:
+     * "View your email messages and settings" (gmail.readonly)
+     * "See your primary Google Account email address"
+     * "See your personal info"
+
+Step 3: User Grants Permission
+   - User clicks "Allow" on Google's consent screen
+   - Google redirects user back to our callback URL with an authorization code
+
+Step 4: Exchange Code for Tokens
+   - Our backend receives the authorization code
+   - Backend makes server-to-server request to Google's token endpoint
+   - Exchanges code for:
+     * Access Token (short-lived, ~1 hour, used for API calls)
+     * Refresh Token (long-lived, used to get new access tokens)
+
+Step 5: Store Tokens & Redirect User
+   - Backend stores tokens in memory (associated with user's Clerk ID)
+   - User is redirected back to the dashboard
+   - User is now "connected" to Gmail
+
+
+SCOPES WE REQUEST
+-----------------
+  openid                                         - Basic OpenID authentication
+  https://www.googleapis.com/auth/gmail.readonly - Read-only access to emails
+  https://www.googleapis.com/auth/userinfo.email - Get user's email address
+  https://www.googleapis.com/auth/userinfo.profile - Get user's profile info
+
+Note: We use gmail.readonly (not gmail.modify) so we can only read emails,
+not send, delete, or modify them. Might need to change this for the actual
+SaaS since we do send emails
+
+
+MAKING GMAIL API CALLS
+----------------------
+Once we have an access token, we can call the Gmail API:
+
+  1. threads.list  - Get list of email thread IDs matching a query
+  2. threads.get   - Get full thread with all messages
+  3. messages.get  - Get a specific message
+  4. attachments.get - Download attachment content
+
+Each API call includes the access token in the Authorization header:
+  Authorization: Bearer {access_token}
+
+
+TOKEN REFRESH
+-------------
+Access tokens expire after ~1 hour. When expired:
+  1. We use the refresh token to get a new access token
+  2. No user interaction required
+  3. Process is automatic and transparent
+
+
+================================================================================
+PART 2: IDENTIFYING NETWORKING EMAILS
+================================================================================
+
+OVERVIEW
+--------
+We use a 3-phase, 3-tier approach to efficiently identify networking emails
+while minimizing API calls and LLM usage.
+
+
+PHASE 1: GMAIL QUERY (Coarse Pre-filtering)
+-------------------------------------------
+
+Purpose: Get candidate emails using Gmail's built-in search.
+
+Query Used:
+  from:me ("chat" OR "connect" OR "call" OR "alumni" OR "outreach" OR 
+           "coffee" OR "intro" OR "informational" OR "networking" OR 
+           "reaching out" OR "career" OR "opportunity")
+  -filename:ics
+  -subject:"calendar" -subject:"invite" -subject:"accepted"
+  -subject:"declined" -subject:"tentative"
+
+What This Does:
+  - from:me         → Only emails SENT by the user (outreach emails)
+  - Keywords        → Must contain networking-related words
+  - -filename:ics   → Exclude calendar invite attachments
+  - -subject:...    → Exclude calendar-related subjects
+
+Result: Allow 200 candidate threads that might be networking emails. We can change this
+
+API Call: threads.list (returns thread IDs and snippets only - very cheap)
+
+
+PHASE 2: METADATA CLASSIFICATION (Headers Only)
+-----------------------------------------------
+
+Purpose: Filter candidates using metadata without downloading full email body.
+
+For each candidate thread, we call threads.get with format=metadata to get
+only the email headers (From, To, Subject, Date, etc.) - not the full body.
+
+Then we run a 3-tier classification:
+
+
+TIER 1: HARD FILTERS (Instant Rejection)
+........................................
+
+Check headers for obvious non-networking signals. Reject if:
+
+  Headers indicating bulk/automated email:
+    - Precedence: bulk
+    - Auto-Submitted: auto-generated
+    - List-Unsubscribe header present
+
+  Sender patterns indicating automated email:
+    - Contains: noreply, no-reply, notifications, mailer-daemon
+    - Contains: newsletter, marketing, donotreply
+
+  Subject indicates transactional/non-networking:
+    - "your order", "order confirmation", "shipping"
+    - "password reset", "verification code", "verify your"
+    - "receipt", "invoice", "payment"
+    - "weekly digest", "newsletter", "announcement"
+    - "assignment due", "grade posted", "class update"
+    - "shared a document", "mentioned you", "reminder:"
+
+If any of these match → Email is NOT networking → Skip to next thread
+
+
+TIER 2: PATTERN SCORING (Subject + Snippet)
+...........................................
+
+If the email passes Tier 1, calculate a networking score.
+
+Positive Signals (add points):
+  +2 each for patterns like:
+    - "coffee chat", "quick call", "informational interview"
+    - "connect with you", "intro", "introduction"
+    - "following up", "follow up", "reaching out"
+    - "thank you for your time", "nice meeting you"
+    - "alumni", "mentor", "referral", "opportunity"
+    - "career advice", "would love to connect"
+
+  +2 for 1:1 email (single recipient)
+  +1 for reply (Re:)
+  +1 for .edu domain sender
+  +1 for corporate domain sender
+
+Negative Signals (subtract points):
+  -3 each for patterns like:
+    - "unsubscribe", "opt out"
+    - "order confirmation", "password reset"
+    - "newsletter", "weekly digest"
+    - "assignment", "grade posted"
+
+  -2 for many recipients (>5)
+
+Score Interpretation:
+  Score >= 3   → NETWORKING (confident)       → Include this email
+  Score <= -2  → NOT NETWORKING (confident)   → Exclude this email
+  Score -1 to 2 → UNCERTAIN                   → Proceed to Tier 3
+
+
+TIER 3: LLM CLASSIFICATION (Full Body Analysis)
+...............................................
+
+Only for uncertain cases (score -1 to 2) when Ollama is available.
+
+Process:
+  1. Fetch full email thread body (threads.get with format=full)
+  2. Extract first 5 messages with sender, subject, date, body (truncated)
+  3. Send to Ollama (llama3.2) with classification prompt
+
+Prompt asks:
+  "Is this email thread networking-related? Networking includes:
+   - Informational interviews, coffee chats
+   - Job/internship outreach
+   - Alumni connections
+   - Professional introductions
+   - Recruiter conversations
+   - Career advice requests"
+
+LLM Response:
+  {
+    "is_networking": true/false,
+    "confidence": 0.85,
+    "reason": "User is reaching out to alumni for career advice"
+  }
+
+If Ollama is NOT available:
+  - Uncertain emails default to NOT networking (conservative approach)
+
+
+PHASE 3: FULL THREAD DOWNLOAD (Winners Only)
+--------------------------------------------
+
+For emails classified as networking:
+
+  1. Download full thread (all messages with bodies)
+  2. Extract structured data:
+     - Counterparty (the other person's email and name)
+     - Firm/company (extracted from email domain or body)
+     - Dates (first contact, last response)
+     - Meeting status (did they meet?)
+     - Status (awaiting response, in conversation, etc.)
+     - Next steps (if mentioned)
+  3. Store in compressed JSONL file
+  4. Display in dashboard
+
+
+================================================================================
+EFFICIENCY SUMMARY
+================================================================================
+
+This approach minimizes cost and API calls:
+
+  Phase 1 (Gmail Query):     1 API call for up to 200 threads
+  Phase 2 (Tier 1 & 2):      1 API call per thread (metadata only)
+  Phase 2 (Tier 3 - LLM):    Only for ~10-20% of threads
+  Phase 3 (Full Download):   Only for confirmed networking emails
+
+Example with 200 candidate threads:
+  - 100 rejected by Tier 1 (headers)          → 0 LLM calls
+  - 70 rejected by Tier 2 (low score)         → 0 LLM calls  
+  - 20 uncertain (use LLM)                    → 20 LLM calls
+  - 10 confident networking                   → 0 LLM calls
+  
+  Final: ~15-20 networking emails identified
+  LLM calls: Only 20 (not 200)
+  Full body downloads: Only ~15-20 (not 200)
+
+
+================================================================================
+END OF DOCUMENT
+================================================================================
+
